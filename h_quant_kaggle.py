@@ -123,8 +123,9 @@ class Attention(nn.Module):                      # multi-head causal self-attent
         t = torch.arange(T, device=q.device)     # position numbers 0 ... T-1
         sealed = (t[None, :] // G) < (t[:, None] // G)  # [query t, key j] True when key j lies in an EARLIER group than the query: that group is complete, so it was quantized
         ones = torch.ones_like(sealed)           # per-token quantization needs no waiting: every key/value is stored quantized at once
-        sk = ones if KVQ["k_mode"] == "token" else sealed   # which keys the query reads in quantized form
-        sv = ones if KVQ["v_mode"] == "token" else sealed   # which values the query reads in quantized form
+        wait = KVQ.get("resid", False)           # control switch (cell 7): True = per-token mode ALSO keeps the newest positions exact, like per-channel mode must
+        sk = ones if (KVQ["k_mode"] == "token" and not wait) else sealed   # which keys the query reads in quantized form
+        sv = ones if (KVQ["v_mode"] == "token" and not wait) else sealed   # which values the query reads in quantized form
         scores_fp = q @ k.transpose(-2, -1)      # scores with the original keys (used for the newest, not yet sealed group)
         scores_q = q @ kq.transpose(-2, -1)      # scores with the quantized keys
         scores = torch.where(sk, scores_q, scores_fp) / self.head_size**0.5   # pick per (query, key) pair, then scale as always
@@ -375,4 +376,46 @@ for bits in (8, 4, 3, 2):                        # bit widths
         eff = bits + 32 / 16                     # bits per stored number including a 16-bit scale and a 16-bit offset per group of 16 numbers
         per_char = 4 * 2 * 64 * eff / 8          # 4 layers x (keys + values) x 64 numbers x bits / 8 bytes (FP32 would be 2048)
         print(f"{bits:4d} {k_mode:>8s} {v_mode:>8s} {eff:9.1f} {per_char:10.0f} {e['val']:8.4f} {e['val'] - base['val']:+8.4f}", flush=True)   # one line
+KVQ = None                                       # switch off again
+
+# %% ---------------- CELL 7: control experiment: give per-token mode the same exact "newest 16 positions" window, and count the real memory
+# Why: in cell 6 the per-channel modes read the newest (not yet complete) group of 16 positions in full precision, per-token mode did not.
+# So "channel beats token" there mixes two effects: the direction of the scales AND the exact window. Here all four variants use the same exact window.
+# (Safety: the first run of this cell gave exactly the cell-6 numbers because the model object still used the OLD attention code.
+#  So this cell now installs the new code into the model's own class, and then PROVES the control switch has an effect before it measures anything.)
+def forward_kvq_new(self, q, k, v, B, T, C):     # the attention-with-quantized-cache method, now with the control switch (same as cell 2)
+    bits, G = KVQ["bits"], KVQ["group"]          # how many bits, and the number of positions per group
+    kq = kv_fake_quant(k, bits, KVQ["k_mode"], G)   # keys as they would be stored (quantized, then read back)
+    vq = kv_fake_quant(v, bits, KVQ["v_mode"], G)   # values as they would be stored
+    t = torch.arange(T, device=q.device)         # position numbers 0 ... T-1
+    sealed = (t[None, :] // G) < (t[:, None] // G)  # [query t, key j] True when key j lies in an EARLIER group than the query (that group is complete)
+    ones = torch.ones_like(sealed)               # "every key/value is read quantized"
+    wait = KVQ.get("resid", False)               # control switch: True = per-token mode ALSO keeps the newest group exact
+    sk = ones if (KVQ["k_mode"] == "token" and not wait) else sealed   # which keys the query reads quantized
+    sv = ones if (KVQ["v_mode"] == "token" and not wait) else sealed   # which values the query reads quantized
+    scores_fp = q @ k.transpose(-2, -1)          # scores with the original keys
+    scores_q = q @ kq.transpose(-2, -1)          # scores with the quantized keys
+    scores = torch.where(sk, scores_q, scores_fp) / self.head_size**0.5   # pick per (query, key) pair, then scale
+    scores = scores.masked_fill(self.mask[:T, :T] == 0, float("-inf"))    # causal mask
+    w = F.softmax(scores, dim=-1)                # attention weights
+    out = (w * sv) @ vq + (w * (~sv)) @ v        # quantized values where sealed, original values for the newest group
+    return self.proj(out.transpose(1, 2).contiguous().view(B, T, C))   # merge the heads, apply the output layer
+type(model.blocks[0].attn).forward_kvq = forward_kvq_new   # install it into the class that the model's attention layers really belong to
+xc, _ = get_batch(val, 8)                        # a small batch for the proof
+KVQ = dict(bits=2, k_mode="token", v_mode="token", group=16, resid=False); a = model(xc)[0]   # per-token, no exact window
+KVQ = dict(bits=2, k_mode="token", v_mode="token", group=16, resid=True); b = model(xc)[0]    # per-token, with the exact window
+diff = (a - b).abs().max().item()                # how different are the two outputs?
+print(f"control switch effect (max logit difference, must be > 0): {diff:.6f}")   # proof line
+assert diff > 0, "the resid switch has no effect: re-run cells 1-3, then run the first lines of cell 4 to reload the model, then this cell"   # stop if not
+G = 16                                           # positions per group
+print("CONTROL: all four variants keep the newest group exact (so the only difference is the direction of the scales)")   # header
+print(f"{'bits':>4s} {'keys':>8s} {'values':>8s} {'val':>8s} {'d val':>8s} {'cache bytes (64 pos.)':>22s}")   # columns
+for bits in (4, 3, 2):                           # bit widths
+    for k_mode, v_mode in (("token", "token"), ("channel", "token"), ("token", "channel"), ("channel", "channel")):   # four direction combinations
+        KVQ = dict(bits=bits, k_mode=k_mode, v_mode=v_mode, group=G, resid=True)   # quantized KV path, with the exact window for every variant
+        e = estimate_loss(model)                 # measure
+        per_tensor = 48 * 4 * 64 * (bits + 2) / 8 + 16 * 4 * 64 * 4   # keys (or values): 48 sealed positions at (bits+2) bits + 16 exact positions in 32-bit floats, 4 layers x 64 numbers each
+        print(f"{bits:4d} {k_mode:>8s} {v_mode:>8s} {e['val']:8.4f} {e['val'] - base['val']:+8.4f} {2 * per_tensor:22,.0f}", flush=True)   # keys + values
+print("reference: FP32 cache of 64 positions =", f"{64 * 2048:,}", "bytes;  per-token with no exact window at 8/4/3/2 bits =",
+      ", ".join(f"{4096 * (b_ + 2):,}" for b_ in (8, 4, 3, 2)), "bytes")   # what cell 6's per-token rows really cost
 KVQ = None                                       # switch off again
